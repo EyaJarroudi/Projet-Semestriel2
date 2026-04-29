@@ -215,44 +215,17 @@ export function registerIngestRoutes(app: FastifyInstance) {
   );
 
   app.post(
-    '/api/ingest/ttn',
+    '/api/ingest/gsm',
     {
       preHandler: app.auth.requireApiKey('INGEST'),
     },
     async (request, reply) => {
-      const parsed = ttnWebhookSchema.safeParse(request.body);
+      const parsed = ingestBodySchema.safeParse(request.body);
       if (!parsed.success) {
-        return reply.code(400).send({ error: 'Invalid TTN webhook body', details: parsed.error.flatten() });
+        return reply.code(400).send({ error: 'Invalid body', details: parsed.error.flatten() });
       }
 
-      const ttn = parsed.data;
-
-      const deviceId = ttn.end_device_ids?.dev_eui || undefined;
-      const receivedAt = ttn.uplink_message?.received_at || undefined;
-      const decoded = ttn.uplink_message?.decoded_payload;
-
-      const firstRx = ttn.uplink_message?.rx_metadata?.[0];
-      const gatewayId = firstRx?.gateway_ids?.gateway_id;
-      const rssi = firstRx?.rssi;
-      const snr = firstRx?.snr;
-
-      const body: z.infer<typeof ingestBodySchema> = {
-        gatewayId,
-        deviceId,
-        receivedAt,
-        rssi,
-        snr,
-        payloadB64: ttn.uplink_message?.frm_payload,
-        decoded: decoded ?? null,
-      };
-
-      // Allow fallback where formatter places deviceId inside decoded_payload.
-      if (!body.deviceId && body.decoded && typeof body.decoded === 'object') {
-        const fallback = extractDeviceId({ decoded: body.decoded } as any);
-        if (fallback) body.deviceId = fallback;
-      }
-
-      return processIngest(body, reply);
+      return processIngest(parsed.data, reply);
     },
   );
 }

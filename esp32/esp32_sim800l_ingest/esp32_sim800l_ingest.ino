@@ -1,316 +1,230 @@
-// ESP32-WROVER-F + SIM800L -> Send data to backend ingest endpoint
-//
-// What you must edit (4 fields):
-// 1) APN
-// 2) BACKEND_HOST (public domain or public IP, optionally with :port)
-// 3) DEVICE_ID
-// 4) INGEST_KEY
-//
-// Libraries (install from Arduino Library Manager):
-// - TinyGSM
-// - ArduinoHttpClient
-//
-// Notes:
-// - SIM800L is 2G only.
-// - Backend must be public. Do NOT use localhost.
-// - Power for SIM800L must handle ~2A peaks (separate supply recommended).
-
 #define TINY_GSM_MODEM_SIM800
-
 #include <TinyGsmClient.h>
 #include <ArduinoHttpClient.h>
+#include <ArduinoJson.h>
 
-// --------- EDIT THESE 4 VALUES ---------
-// APN (Tunisie Telecom starting point): try "internet" first.
-// If it fails, try: "ttnet" then "internet.tn".
-const char APN[] = "internet";
-// You can paste either:
-// - host:port                 (example: "1.2.3.4:4000")
-// - full URL incl. path        (example: "http://1.2.3.4:4000/api/ingest/lora")
-// - ngrok forwarding URL       (example: "http://xxxx.ngrok-free.app:80")
-const char *BACKEND_HOST = "a8563d28cad1bc.lhr.life:80";
-const char *DEVICE_ID = "ESP32-TRP-0001"; // must match what you entered in Deploy New Trap
-const char *INGEST_KEY = "FHdIqthg1Gs0KRKmSzj_ViVR_08qWf7FlVUjlnuhiyo";
-// ---------------------------------------
+// --- CONFIGURATION MATÉRIELLE (LilyGo T-Call V1.3 Officiel) ---
+#define MODEM_RX 26
+#define MODEM_TX 27
+#define MODEM_PWRKEY 4
+#define MODEM_RST 5
+#define MODEM_POWER_ON 23
+#define SENSOR_PIN 34
 
-// Backend settings
-const int BACKEND_PORT_DEFAULT = 4000;
-const char *INGEST_PATH = "/api/ingest/lora";
+// --- CONFIGURATION RÉSEAU & BACKEND ---
+const char apn[] = "internet";
+const char gprsUser[] = "";
+const char gprsPass[] = "";
 
-// UART wiring (change if needed)
-static const int MODEM_RX = 16; // ESP32 RX  <- SIM800L TX
-static const int MODEM_TX = 17; // ESP32 TX  -> SIM800L RX
-// If your board exposes SIM800L PWRKEY, set its ESP32 pin here.
-// Keep -1 if not connected.
-static const int MODEM_PWRKEY = -1;
+// URL du tunnel public (Cloudflare quick tunnel créé)
+// Remplacez par votre URL si vous relancez un tunnel différent
+const char server[] = "guards-attempting-connect-timber.trycloudflare.com";
+// Adresses IP publiques du service (utilisées pour test DNS/fallback). Ces IP
+// viennent du `nslookup` et peuvent changer.
+const char serverIp1[] = "104.16.230.132";
+const char serverIp2[] = "104.16.231.132";
+const int port = 80;
+const int altPort = 8080;
+const char resource[] = "/api/ingest/gsm";
 
-// SIM800L default baud is often 9600
-static const uint32_t MODEM_BAUD = 9600;
-static const uint32_t MODEM_BAUD_CANDIDATES[] = {9600, 19200, 38400, 57600, 115200};
+// Clé d'API (doit correspondre au backend)
+const char apiKey[] = "dev-admin-bootstrap-key";
 
+// Simulation settings (useful for testing without wiring the physical sensor)
+// Set SIMULATE_SENSOR to 1 to use the simulated values below.
+// Set SIMULATE_TRIGGER to 1 to force a triggered state (will attempt SMS if true).
+#define SIMULATE_SENSOR 1
+#define SIMULATE_TRIGGER 0
+#define SIMULATED_RAW_VALUE 600
+
+// --- INITIALISATION ---
 HardwareSerial SerialAT(1);
 TinyGsm modem(SerialAT);
-TinyGsmClient gsmClient(modem);
-static char backendHostOnly[128] = {0};
-static int backendPort = BACKEND_PORT_DEFAULT;
-HttpClient *http = nullptr;
-
-static void parseBackendHost(const char *hostWithOptionalPort)
-{
-    String backend = String(hostWithOptionalPort);
-    backend.trim();
-
-    // Allow users to paste full URLs (common beginner mistake).
-    if (backend.startsWith("http://"))
-        backend = backend.substring(7);
-    if (backend.startsWith("https://"))
-        backend = backend.substring(8);
-
-    // Strip path/query if present.
-    int slashIndex = backend.indexOf('/');
-    if (slashIndex >= 0)
-        backend = backend.substring(0, slashIndex);
-
-    int colonIndex = backend.indexOf(':');
-    String hostPart = (colonIndex >= 0) ? backend.substring(0, colonIndex) : backend;
-    String portPart = (colonIndex >= 0) ? backend.substring(colonIndex + 1) : String(BACKEND_PORT_DEFAULT);
-
-    hostPart.trim();
-    portPart.trim();
-
-    if (hostPart.length() == 0)
-    {
-        return;
-    }
-
-    hostPart.toCharArray(backendHostOnly, sizeof(backendHostOnly));
-
-    long parsedPort = portPart.toInt();
-    if (parsedPort > 0 && parsedPort <= 65535)
-    {
-        backendPort = (int)parsedPort;
-    }
-}
-
-static void failForever(const char *msg)
-{
-    Serial.println(msg);
-    while (true)
-    {
-        delay(1000);
-    }
-}
-
-static bool ensureConnected()
-{
-    if (!modem.isNetworkConnected())
-    {
-        if (!modem.waitForNetwork(60000L))
-        {
-            Serial.println("No network (2G coverage?)");
-            return false;
-        }
-    }
-
-    if (!modem.isGprsConnected())
-    {
-        if (!modem.gprsConnect(APN, "", ""))
-        {
-            Serial.println("GPRS attach failed (APN?)");
-            return false;
-        }
-    }
-
-    return true;
-}
-
-static void pulsePwrKeyIfConfigured()
-{
-    if (MODEM_PWRKEY < 0)
-    {
-        return;
-    }
-
-    pinMode(MODEM_PWRKEY, OUTPUT);
-    // SIM800L usually needs a low pulse on PWRKEY to power on.
-    digitalWrite(MODEM_PWRKEY, HIGH);
-    delay(100);
-    digitalWrite(MODEM_PWRKEY, LOW);
-    delay(1200);
-    digitalWrite(MODEM_PWRKEY, HIGH);
-    delay(2500);
-}
-
-static bool rawAtCheck(unsigned long timeoutMs)
-{
-    while (SerialAT.available())
-    {
-        SerialAT.read();
-    }
-
-    SerialAT.print("AT\r\n");
-
-    String reply;
-    unsigned long start = millis();
-    while (millis() - start < timeoutMs)
-    {
-        while (SerialAT.available())
-        {
-            char c = (char)SerialAT.read();
-            reply += c;
-        }
-        if (reply.indexOf("OK") >= 0)
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-static bool probeModemAtBaud(uint32_t baud)
-{
-    SerialAT.begin(baud, SERIAL_8N1, MODEM_RX, MODEM_TX);
-    delay(700);
-
-    if (rawAtCheck(1000L))
-    {
-        Serial.print("Raw AT check passed at baud ");
-        Serial.println(baud);
-        return true;
-    }
-
-    for (int attempt = 0; attempt < 3; ++attempt)
-    {
-        if (modem.testAT(1000L))
-        {
-            Serial.print("Modem answered at baud ");
-            Serial.println(baud);
-            return true;
-        }
-        delay(200);
-    }
-
-    return false;
-}
-
-static bool initializeModem()
-{
-    Serial.println("Starting modem...");
-
-    pulsePwrKeyIfConfigured();
-
-    bool atOk = false;
-    for (size_t i = 0; i < (sizeof(MODEM_BAUD_CANDIDATES) / sizeof(MODEM_BAUD_CANDIDATES[0])); ++i)
-    {
-        uint32_t baud = MODEM_BAUD_CANDIDATES[i];
-        Serial.print("Trying baud ");
-        Serial.println(baud);
-
-        if (probeModemAtBaud(baud))
-        {
-            atOk = true;
-            break;
-        }
-    }
-
-    if (!atOk)
-    {
-        return false;
-    }
-
-    // restart() is preferred, then init() fallback.
-    if (modem.restart())
-    {
-        return true;
-    }
-
-    Serial.println("restart() failed, trying init()...");
-    if (modem.init())
-    {
-        return true;
-    }
-
-    // Some modules still answer AT even when init/restart fails.
-    return modem.testAT(1000L);
-}
+TinyGsmClient client(modem);
 
 void setup()
 {
-    Serial.begin(115200);
-    delay(200);
+  Serial.begin(115200);
+  delay(1000);
 
-    // Start with default baud, then probe if needed.
-    SerialAT.begin(MODEM_BAUD, SERIAL_8N1, MODEM_RX, MODEM_TX);
-    delay(600);
+  // Alimentation SIM800L
+  pinMode(MODEM_POWER_ON, OUTPUT);
+  digitalWrite(MODEM_POWER_ON, HIGH);
 
-    if (!initializeModem())
-    {
-        failForever("Modem init failed. Check: power (4V/2A peak), TX/RX wiring, GND common, SIM inserted, and baud.");
-    }
+  pinMode(MODEM_PWRKEY, OUTPUT);
+  digitalWrite(MODEM_PWRKEY, LOW);
+  delay(1000);
+  digitalWrite(MODEM_PWRKEY, HIGH);
 
-    modem.sendAT("+CMEE=2");
-    modem.waitResponse();
+  SerialAT.begin(115200, SERIAL_8N1, MODEM_RX, MODEM_TX);
+  delay(3000);
 
-    if (!ensureConnected())
-    {
-        Serial.println("Connect failed. Check power, SIM, antenna, APN.");
-    }
-    else
-    {
-        Serial.println("Connected.");
-    }
+  // Activer le debug AT (affiche les échanges AT dans le Moniteur Série)
+  SerialAT.setDebugOutput(true);
 
-    parseBackendHost(BACKEND_HOST);
-    if (backendHostOnly[0] == '\0')
-    {
-        failForever("BACKEND_HOST is empty");
-    }
+  Serial.println("Initialisation du modem...");
+  if (!modem.restart())
+  {
+    Serial.println("Échec redémarrage modem");
+    return;
+  }
 
-    Serial.print("Backend: ");
-    Serial.print(backendHostOnly);
-    Serial.print(":");
-    Serial.println(backendPort);
+  Serial.print("Connexion au réseau mobile...");
+  if (!modem.waitForNetwork(60000L))
+  {
+    Serial.println(" Échec réseau");
+    return;
+  }
+  Serial.println(" Connecté !");
 
-    http = new HttpClient(gsmClient, backendHostOnly, backendPort);
+  Serial.print("Connexion GPRS...");
+  if (!modem.gprsConnect(apn, gprsUser, gprsPass))
+  {
+    Serial.println(" Échec GPRS");
+  }
+  else
+  {
+    Serial.println(" GPRS OK !");
+    Serial.print("Modem info: ");
+    Serial.println(modem.getModemInfo());
+    Serial.print("Signal quality (RSSI): ");
+    Serial.println(modem.getSignalQuality());
+  }
 }
 
 void loop()
 {
-    if (!ensureConnected())
+#if SIMULATE_SENSOR
+  int rawValue = SIMULATED_RAW_VALUE; // valeur simulée (change si besoin)
+  bool isTriggered = (SIMULATE_TRIGGER != 0) ? true : (rawValue > 500);
+#else
+  int rawValue = analogRead(SENSOR_PIN);
+  bool isTriggered = (rawValue > 500);
+#endif
+
+  StaticJsonDocument<300> doc;
+  doc["trapId"] = "PIEGE_RODENT_01";
+  doc["deviceId"] = "ESP32_WROVER_EYA";
+  doc["rssi"] = modem.getSignalQuality();
+
+  JsonObject decoded = doc.createNestedObject("decoded");
+  decoded["triggered"] = isTriggered;
+  decoded["batteryPct"] = 85;
+  decoded["sensorValue"] = rawValue;
+
+  String jsonPayload;
+  serializeJson(doc, jsonPayload);
+
+  Serial.println("Envoi HTTP au backend...");
+  // Diagnostic: tenter une connexion TCP via TinyGsmClient avant la requête
+  auto testTcp = [&](const char *ip, int p) -> bool
+  {
+    Serial.print("Test TCP ");
+    Serial.print(ip);
+    Serial.print(":");
+    Serial.print(p);
+    Serial.println(" ...");
+    if (!client.connect(ip, p))
     {
-        delay(5000);
-        return;
+      Serial.println("  -> echec TCP");
+      return false;
     }
-
-    if (http == nullptr)
+    else
     {
-        delay(5000);
-        return;
+      Serial.println("  -> TCP OK");
+      client.stop();
+      return true;
     }
+  };
 
-    // Minimal payload the backend accepts (deviceId required)
-    String payload = String("{\"deviceId\":\"") + DEVICE_ID +
-                     "\",\"decoded\":{\"temperature\":26.4,\"humidity\":55,\"triggered\":false}}";
+  Serial.println("Tests TCP diagnostics:");
+  bool okIp1 = testTcp(serverIp1, port); // tunnel IP 1
+  bool okIp2 = testTcp(serverIp2, port); // tunnel IP 2
+  testTcp("1.1.1.1", 80);                // Cloudflare DNS anycast (test HTTP port)
+  testTcp("93.184.216.34", 80);          // example.com (test HTTP)
 
-    Serial.println("Sending to ingest...");
+  // Test DNS resolution via modem by attempting a connect to hostname
+  bool okHost = false;
+  Serial.println("Test connect(host) for DNS (modem) ...");
+  if (client.connect(server, port))
+  {
+    Serial.println("  -> connect(host) OK");
+    client.stop();
+    okHost = true;
+  }
+  else
+  {
+    Serial.println("  -> connect(host) echec");
+  }
 
-    http->beginRequest();
-    http->post(INGEST_PATH);
-    http->sendHeader("Content-Type", "application/json");
-    http->sendHeader("X-API-Key", INGEST_KEY);
-    http->sendHeader("Content-Length", payload.length());
-    http->beginBody();
-    http->print(payload);
-    http->endRequest();
+  // Choisir l'hôte/port à utiliser (préférer le nom si DNS fonctionne)
+  const char *useHost = server;
+  int usePort = port;
+  if (!okHost)
+  {
+    if (okIp1)
+      useHost = serverIp1;
+    else if (okIp2)
+      useHost = serverIp2;
+    else
+    {
+      Serial.println("Aucune route TCP vers le tunnel détectée. Re-essayer plus tard.");
+      delay(20000);
+      return;
+    }
+  }
 
-    int statusCode = http->responseStatusCode();
-    String response = http->responseBody();
+  // Construire et envoyer la requête HTTP avec retries
+  int maxAttempts = 3;
+  int statusCode = 0;
+  String response;
+  for (int attempt = 1; attempt <= maxAttempts; ++attempt)
+  {
+    Serial.print("HTTP attempt ");
+    Serial.print(attempt);
+    Serial.println("...");
+    HttpClient localHttp(client, useHost, usePort);
+    localHttp.beginRequest();
+    localHttp.post(resource);
+    // Si on utilise une IP en lieu du nom, ajouter l'en-tête Host requis
+    if (!okHost)
+      localHttp.sendHeader("Host", server);
+    localHttp.sendHeader("Content-Type", "application/json");
+    localHttp.sendHeader("bypass-tunnel-reminder", "true");
+    localHttp.sendHeader("x-api-key", apiKey);
+    localHttp.sendHeader("Content-Length", String(jsonPayload.length()));
+    localHttp.print(jsonPayload);
+    localHttp.endRequest();
 
-    Serial.print("HTTP status: ");
+    statusCode = localHttp.responseStatusCode();
+    response = localHttp.responseBody();
+    Serial.print("Statut HTTP: ");
     Serial.println(statusCode);
-    Serial.println("Response:");
+    Serial.print("Reponse: ");
     Serial.println(response);
 
-    delay(15000);
+    if (statusCode == 200)
+      break;
+    // close and retry
+    client.stop();
+    if (attempt < maxAttempts)
+    {
+      Serial.println("HTTP non-200, retrying in 5s...");
+      delay(5000);
+    }
+  }
+
+  // Fermer la connexion TCP proprement
+  client.stop();
+
+  if (isTriggered)
+  {
+    Serial.println("ALERTE ! Envoi SMS...");
+    String message = "Alerte : Le piege PIEGE_RODENT_01 a ete declenche !";
+    bool smsOk = modem.sendSMS("+21655479646", message);
+    Serial.print("sendSMS returned: ");
+    Serial.println(smsOk ? "OK" : "FAIL");
+  }
+
+  delay(20000);
 }

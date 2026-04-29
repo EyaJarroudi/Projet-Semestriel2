@@ -372,4 +372,31 @@ That means Docker/Compose isn’t installed or isn’t on your PATH.
 - macOS/Windows: install **Docker Desktop**
 - Or skip Docker entirely and use a **managed Postgres** (see “Best non-local database” above), then run `npm --prefix backend run prisma:deploy`
 
+### ESP32 returns "HTTP status: 503" and "closed:0"
+
+This error means the ESP32 successfully established an internet connection and reached the tunneling service (like `lhr.life` or `ngrok`), but the tunneling service could not forward the request to your local backend.
+
+**How to fix:**
+1. **Ensure the backend is running:** Open a terminal in the `backend` folder and run `npm run dev`. It must be running on port 4000.
+2. **Check your tunnel:** Make sure your tunneling service is active and pointing to port 4000 (e.g., `ssh -R 80:localhost:4000 localhost.run`).
+3. **Update URL if it changed:** If you restarted your free tunnel, it likely gave you a new URL. Copy the new URL (without `http://`), paste it into the `BACKEND_HOST` variable in your Arduino code, and upload it again.
+
+### Payload Requirements / HTTP 404 on ESP32
+
+With the new FastAPI configuration, the trap **must** exist in the database before the ESP32 can send data to it.
+
+1. Open a terminal in the `backend` directory and run `npx prisma studio`.
+2. Open the `Sensor` table and create a new record.
+3. Set the `trapId` to exactly match your `DEVICE_ID` from the Arduino code (e.g., `ESP32-TRP-0001`).
+4. Set the `status` to `ARMED`.
+5. Make sure your ESP32 payload explicitly includes the `trapId`. Your `String payload` in your `esp32_sim800l_ingest.ino` should look like this:
+
+```cpp
+    String payload = String("{\"trapId\":\"") + DEVICE_ID + 
+                     "\",\"deviceId\":\"" + DEVICE_ID + 
+                     "\",\"decoded\":{\"temperature\":26.4,\"humidity\":55,\"triggered\":false}}";
+```
+
+Once this is updated, your dashboard will automatically update when the ESP32 posts its data!
+
 ---
